@@ -1,9 +1,29 @@
 from fastapi.testclient import TestClient
+from prometheus_client.parser import text_string_to_metric_families
 
 from app.main import app, rag
 
 
 client = TestClient(app)
+
+
+def test_chat_metrics(monkeypatch) -> None:
+    def samples():
+        return {
+            (s.name, s.labels.get("outcome")): s.value
+            for family in text_string_to_metric_families(client.get("/metrics").text)
+            for s in family.samples
+        }
+
+    before = samples()
+    monkeypatch.setattr(rag, "answer", lambda *_: "Example answer")
+    assert client.post("/api/chat", json={"question": "Who?"}).status_code == 200
+    assert client.post("/api/chat", json={}).status_code == 422
+    after = samples()
+    for key in [("lumen_chat_requests_total", "success"), ("lumen_chat_requests_total", "error"),
+                ("lumen_chat_answer_seconds_count", None)]:
+        assert after[key] - before[key] == 1
+    assert after["lumen_chat_answer_seconds_sum", None] > before["lumen_chat_answer_seconds_sum", None]
 
 
 def test_health() -> None:

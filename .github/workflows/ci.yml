@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   AWS_REGION: ${{ secrets.AWS_REGION }}
@@ -85,15 +85,8 @@ jobs:
           docker push $ECR_REGISTRY/$ECR_REPOSITORY:${{ github.sha }}
           docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
 
-  update-deployment:
-    needs: test-build-push
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v6
       - name: Record the published image for Argo CD
+        if: github.event_name == 'push'
         run: |
           sed -i -E "s|(image: .*/lumen-rag:).*|\1$GITHUB_SHA|" k8s/deployment.yaml
           git config user.name "github-actions[bot]"

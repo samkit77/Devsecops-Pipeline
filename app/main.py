@@ -1,7 +1,10 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
+from time import perf_counter
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Summary, generate_latest
+from starlette.middleware.base import RequestResponseEndpoint
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -14,6 +17,11 @@ from app.rag_service import RagService
 settings = get_settings()
 rag = RagService(settings)
 static_dir = Path(__file__).parent / "static"
+registry = CollectorRegistry()
+chat_requests = Counter("lumen_chat_requests", "Chat requests by HTTP outcome.", ["outcome"], registry=registry)
+for outcome in ("success", "error"):
+    chat_requests.labels(outcome)
+answer_duration = Summary("lumen_chat_answer_seconds", "Time to return a successful chat answer.", registry=registry)
 
 
 @asynccontextmanager
@@ -29,6 +37,27 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def measure_chat(request: Request, call_next: RequestResponseEndpoint) -> Response:
+    if request.method != "POST" or request.url.path != "/api/chat":
+        return await call_next(request)
+    start = perf_counter()
+    outcome = "error"
+    try:
+        response = await call_next(request)
+        if 200 <= response.status_code < 300:
+            outcome = "success"
+            answer_duration.observe(perf_counter() - start)
+        return response
+    finally:
+        chat_requests.labels(outcome).inc()
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics() -> Response:
+    return Response(generate_latest(registry), headers={"Content-Type": CONTENT_TYPE_LATEST})
 
 
 @app.get("/api/health")
