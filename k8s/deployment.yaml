@@ -14,7 +14,7 @@ spec:
     spec:
       containers:
         - name: lumen-rag
-          image: 537287250159.dkr.ecr.us-east-1.amazonaws.com/lumen-rag:latest
+          image: 537287250159.dkr.ecr.us-east-1.amazonaws.com/lumen-rag:c691ecc0820a896bc94e80cbc977fc5439506b51
           imagePullPolicy: Always
           ports:
             - containerPort: 8000
