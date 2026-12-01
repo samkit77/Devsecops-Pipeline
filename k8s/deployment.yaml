@@ -1,0 +1,31 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lumen-rag
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lumen-rag
+  template:
+    metadata:
+      labels:
+        app: lumen-rag
+    spec:
+      containers:
+        - name: lumen-rag
+          image: 537287250159.dkr.ecr.us-east-1.amazonaws.com/lumen-rag:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+          env:
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lumen-rag-secrets
+                  key: OPENAI_API_KEY
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: lumen-rag-secrets
+                  key: DATABASE_URL

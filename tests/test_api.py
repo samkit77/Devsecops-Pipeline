@@ -24,8 +24,10 @@ def test_upload_rejects_unsupported_file() -> None:
 
 
 def test_chat_requires_document(monkeypatch) -> None:
-    monkeypatch.setattr(rag, "_index", None)
-    monkeypatch.setattr(rag, "_chunks", [])
+    def missing_document(_: str) -> list[str]:
+        raise LookupError("Upload a document before asking questions.")
+
+    monkeypatch.setattr(rag, "retrieve", missing_document)
     response = client.post("/api/chat", json={"question": "What is this?"})
     assert response.status_code == 409
 

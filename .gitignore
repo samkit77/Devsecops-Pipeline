@@ -11,17 +11,18 @@ data/*
 .env
 .env.*
 !.env.example
-
+.env.example
 # Python
 __pycache__/
 *.pyc
 .venv/
 venv/
-
+.env.example
 # Local RAG data
 data/
 *.faiss
 store.json
+global-bundle.pem
 
 # Temporary files
 *.tmp

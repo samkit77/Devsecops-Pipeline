@@ -1,10 +1,9 @@
-import json
-import threading
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from typing import Any
 
-import faiss
-import numpy as np
+import psycopg
 from openai import OpenAI
 
 from app.config import Settings
@@ -15,19 +14,18 @@ SYSTEM_PROMPT = """You are a concise document assistant. Answer only from the su
 If the context does not contain the answer, say: "I couldn't find that in the document."
 Do not invent details or use outside knowledge. Use short paragraphs and bullets when useful."""
 
+ConnectionFactory = Callable[[], AbstractContextManager[Any]]
+
 
 class RagService:
-    def __init__(self, settings: Settings):
+    def __init__(
+        self,
+        settings: Settings,
+        connection_factory: ConnectionFactory | None = None,
+    ):
         self.settings = settings
-        self.data_dir = settings.data_dir
-        self.index_path = self.data_dir / "index.faiss"
-        self.store_path = self.data_dir / "store.json"
-        self._lock = threading.RLock()
-        self._index: faiss.Index | None = None
-        self._chunks: list[str] = []
-        self._document: DocumentInfo | None = None
+        self._connection_factory = connection_factory
         self._client: OpenAI | None = None
-        self._load()
 
     @property
     def client(self) -> OpenAI:
@@ -37,76 +35,153 @@ class RagService:
             self._client = OpenAI(api_key=self.settings.openai_api_key)
         return self._client
 
-    def _load(self) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        if not self.index_path.exists() or not self.store_path.exists():
-            return
+    def _connect(self) -> AbstractContextManager[Any]:
+        if self._connection_factory is not None:
+            return self._connection_factory()
+        if not self.settings.database_url:
+            raise RuntimeError("DATABASE_URL is not configured.")
         try:
-            payload = json.loads(self.store_path.read_text(encoding="utf-8"))
-            self._index = faiss.read_index(str(self.index_path))
-            self._chunks = payload["chunks"]
-            self._document = DocumentInfo.model_validate(payload["document"])
-            if self._index.ntotal != len(self._chunks):
-                raise ValueError("Index and chunk metadata are out of sync")
-        except (OSError, ValueError, KeyError, json.JSONDecodeError):
-            self._index = None
-            self._chunks = []
-            self._document = None
+            return psycopg.connect(self.settings.database_url, connect_timeout=10)
+        except psycopg.Error as exc:
+            raise RuntimeError("Could not connect to PostgreSQL.") from exc
+
+    def initialize(self) -> None:
+        dimensions = self.settings.openai_embedding_dimensions
+        try:
+            with self._connect() as connection, connection.cursor() as cursor:
+                cursor.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS documents (
+                        id SMALLINT PRIMARY KEY CHECK (id = 1),
+                        name TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL,
+                        chunk_count INTEGER NOT NULL,
+                        uploaded_at TIMESTAMPTZ NOT NULL
+                    )
+                    """
+                )
+                cursor.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS chunks (
+                        id BIGSERIAL PRIMARY KEY,
+                        document_id SMALLINT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                        chunk_index INTEGER NOT NULL,
+                        content TEXT NOT NULL,
+                        embedding VECTOR({dimensions}) NOT NULL,
+                        UNIQUE (document_id, chunk_index)
+                    )
+                    """
+                )
+        except psycopg.Error as exc:
+            raise RuntimeError("Could not initialize PostgreSQL storage.") from exc
 
     def get_document(self) -> DocumentInfo | None:
-        return self._document
+        try:
+            with self._connect() as connection, connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT name, size_bytes, chunk_count, uploaded_at
+                    FROM documents
+                    WHERE id = 1
+                    """
+                )
+                row = cursor.fetchone()
+        except psycopg.Error as exc:
+            raise RuntimeError("Could not read the document from PostgreSQL.") from exc
 
-    def _embed(self, texts: list[str]) -> np.ndarray:
+        if row is None:
+            return None
+        uploaded_at = row[3].isoformat() if hasattr(row[3], "isoformat") else str(row[3])
+        return DocumentInfo(
+            name=row[0],
+            size=row[1],
+            chunk_count=row[2],
+            uploaded_at=uploaded_at,
+        )
+
+    def _embed(self, texts: list[str]) -> list[list[float]]:
         response = self.client.embeddings.create(
             model=self.settings.openai_embedding_model,
             input=texts,
+            dimensions=self.settings.openai_embedding_dimensions,
         )
-        vectors = np.asarray([item.embedding for item in response.data], dtype="float32")
-        faiss.normalize_L2(vectors)
-        return vectors
+        return [item.embedding for item in response.data]
+
+    def _vector_literal(self, vector: list[float]) -> str:
+        if len(vector) != self.settings.openai_embedding_dimensions:
+            raise RuntimeError("OpenAI returned an unexpected embedding dimension.")
+        return "[" + ",".join(str(float(value)) for value in vector) + "]"
 
     def replace_document(self, name: str, size: int, chunks: list[str]) -> DocumentInfo:
         vectors = self._embed(chunks)
-        index = faiss.IndexFlatIP(vectors.shape[1])
-        index.add(vectors)
+        if len(vectors) != len(chunks):
+            raise RuntimeError("OpenAI returned an unexpected number of embeddings.")
+        uploaded_at = datetime.now(timezone.utc)
         document = DocumentInfo(
             name=name,
             size=size,
             chunk_count=len(chunks),
-            uploaded_at=datetime.now(timezone.utc).isoformat(),
+            uploaded_at=uploaded_at.isoformat(),
         )
 
-        with self._lock:
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            temporary_index = self.data_dir / "index.faiss.tmp"
-            temporary_store = self.data_dir / "store.json.tmp"
-            faiss.write_index(index, str(temporary_index))
-            temporary_store.write_text(
-                json.dumps({"document": document.model_dump(), "chunks": chunks}),
-                encoding="utf-8",
-            )
-            temporary_index.replace(self.index_path)
-            temporary_store.replace(self.store_path)
-            self._index = index
-            self._chunks = chunks
-            self._document = document
+        try:
+            with self._connect() as connection, connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO documents (id, name, size_bytes, chunk_count, uploaded_at)
+                    VALUES (1, %s, %s, %s, %s)
+                    ON CONFLICT (id) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        size_bytes = EXCLUDED.size_bytes,
+                        chunk_count = EXCLUDED.chunk_count,
+                        uploaded_at = EXCLUDED.uploaded_at
+                    """,
+                    (name, size, len(chunks), uploaded_at),
+                )
+                cursor.execute("DELETE FROM chunks WHERE document_id = 1")
+                cursor.executemany(
+                    """
+                    INSERT INTO chunks (document_id, chunk_index, content, embedding)
+                    VALUES (1, %s, %s, %s::vector)
+                    """,
+                    [
+                        (index, chunk, self._vector_literal(vector))
+                        for index, (chunk, vector) in enumerate(zip(chunks, vectors))
+                    ],
+                )
+        except psycopg.Error as exc:
+            raise RuntimeError("Could not store the document in PostgreSQL.") from exc
         return document
 
     def delete_document(self) -> None:
-        with self._lock:
-            self._index = None
-            self._chunks = []
-            self._document = None
-            for path in (self.index_path, self.store_path):
-                path.unlink(missing_ok=True)
+        try:
+            with self._connect() as connection, connection.cursor() as cursor:
+                cursor.execute("DELETE FROM documents WHERE id = 1")
+        except psycopg.Error as exc:
+            raise RuntimeError("Could not delete the document from PostgreSQL.") from exc
 
     def retrieve(self, question: str) -> list[str]:
-        if self._index is None or not self._chunks:
+        query_vector = self._vector_literal(self._embed([question])[0])
+        try:
+            with self._connect() as connection, connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT content
+                    FROM chunks
+                    WHERE document_id = 1
+                    ORDER BY embedding <=> %s::vector
+                    LIMIT %s
+                    """,
+                    (query_vector, self.settings.top_k),
+                )
+                rows = cursor.fetchall()
+        except psycopg.Error as exc:
+            raise RuntimeError("Could not search PostgreSQL.") from exc
+
+        if not rows:
             raise LookupError("Upload a document before asking questions.")
-        query = self._embed([question])
-        count = min(self.settings.top_k, len(self._chunks))
-        _, indices = self._index.search(query, count)
-        return [self._chunks[index] for index in indices[0] if index >= 0]
+        return [row[0] for row in rows]
 
     def answer(self, question: str, history: list[ChatMessage]) -> str:
         contexts = self.retrieve(question)
@@ -128,4 +203,3 @@ class RagService:
             temperature=0.1,
         )
         return response.choices[0].message.content or "I couldn't find that in the document."
-

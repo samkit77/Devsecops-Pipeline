@@ -18,7 +18,8 @@ static_dir = Path(__file__).parent / "static"
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    if settings.database_url:
+        rag.initialize()
     yield
 
 
@@ -32,16 +33,26 @@ app = FastAPI(
 
 @app.get("/api/health")
 def health() -> dict[str, bool]:
+    document_ready = False
+    if settings.database_url:
+        try:
+            document_ready = rag.get_document() is not None
+        except RuntimeError:
+            pass
     return {
         "ok": True,
         "openai_configured": bool(settings.openai_api_key),
-        "document_ready": rag.get_document() is not None,
+        "database_configured": bool(settings.database_url),
+        "document_ready": document_ready,
     }
 
 
 @app.get("/api/document", response_model=DocumentInfo | None)
 def get_document() -> DocumentInfo | None:
-    return rag.get_document()
+    try:
+        return rag.get_document()
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 @app.post("/api/document", response_model=DocumentInfo, status_code=201)
@@ -70,7 +81,10 @@ async def upload_document(file: UploadFile = File(...)) -> DocumentInfo:
 
 @app.delete("/api/document", status_code=204)
 def delete_document() -> None:
-    rag.delete_document()
+    try:
+        rag.delete_document()
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
 @app.post("/api/chat", response_model=ChatResponse)

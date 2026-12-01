@@ -1,15 +1,15 @@
 # Lumen RAG
 
-A focused, single-document Retrieval-Augmented Generation web application built with FastAPI, OpenAI, and a local FAISS index.
+A focused, single-document Retrieval-Augmented Generation web application built with FastAPI, OpenAI, PostgreSQL, and pgvector.
 
 ## Features
 
 - Upload one PDF, DOCX, or TXT document (20 MB maximum)
 - Extract and chunk text with configurable overlap
-- Generate OpenAI embeddings and store them in local FAISS
+- Generate OpenAI embeddings and store them in PostgreSQL with pgvector
 - Retrieve relevant passages with cosine similarity
 - Ask conversational questions grounded in the uploaded document
-- View or delete the active document and its index
+- View or delete the active document and its searchable chunks
 - Responsive, dependency-free browser interface
 - GitHub Actions tests the app and publishes verified Docker images to Amazon ECR
 
@@ -17,7 +17,7 @@ Uploading a new document replaces the current document. This intentionally keeps
 
 ## Run locally
 
-Requires Python 3.11+ and an OpenAI API key.
+Requires Python 3.11+, an OpenAI API key, and PostgreSQL with pgvector. The configured database user must be allowed to create the pgvector extension and application tables on first startup.
 
 ```powershell
 python -m venv .venv
@@ -26,7 +26,7 @@ pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Set `OPENAI_API_KEY` in `.env`, then start the app:
+Set `OPENAI_API_KEY` and `DATABASE_URL` in `.env`, then start the app. URL-encode special characters in the database password.
 
 ```powershell
 uvicorn app.main:app --reload
@@ -36,18 +36,18 @@ Open http://127.0.0.1:8000. Interactive API documentation is available at http:/
 
 ## Run with Docker
 
-Create `.env` from `.env.example`, add the API key, then run:
+Create `.env` from `.env.example`, add the API key and RDS connection URL, then run:
 
 ```powershell
 docker build -t lumen-rag:local .
-docker run -d --name lumen-rag -p 127.0.0.1:8000:8000 --env-file .env --mount type=volume,src=rag-data,dst=/app/data lumen-rag:local
+docker run -d --name lumen-rag -p 127.0.0.1:8000:8000 --env-file .env lumen-rag:local
 ```
 
-Open http://127.0.0.1:8000 and check readiness with `Invoke-RestMethod http://127.0.0.1:8000/api/health`. The FAISS index and chunk metadata persist in the `rag-data` Docker volume. Use `docker stop lumen-rag` and `docker start lumen-rag` for subsequent sessions.
+Open http://127.0.0.1:8000 and check readiness with `Invoke-RestMethod http://127.0.0.1:8000/api/health`. Document metadata, chunks, and embeddings persist in PostgreSQL.
 
 ## Publish to Amazon ECR
 
-Pull requests targeting `main` run pytest, Gitleaks, OWASP Dependency-Check, build the Docker image, and scan it with Trivy. Pushes to `main` also publish the image to private ECR with the full commit SHA as its tag. A failed test, detected secret, or high or critical vulnerability stops publication.
+Pull requests targeting `main` run pytest, Gitleaks, OWASP Dependency-Check, build the Docker image, and report Trivy findings. Pushes to `main` publish full-commit-SHA and `latest` image tags to private ECR. Failed tests, detected secrets, and Dependency-Check findings at CVSS 7 or higher stop publication.
 
 Configure once before the first push to `main`:
 
@@ -73,6 +73,20 @@ Gitleaks requires a `GITLEAKS_LICENSE` secret only when the repository belongs t
 
 After pushing to `main`, open the **Actions** run summary for the published image URI.
 
+## Deploy to Kubernetes
+
+`k8s/deployment.yaml` runs one application replica from ECR. `k8s/service.yaml` exposes it inside the cluster with a ClusterIP Service. Create the credentials directly in the cluster before applying the manifests:
+
+```powershell
+kubectl create secret generic lumen-rag-secrets `
+  --from-literal=OPENAI_API_KEY="your-openai-key" `
+  --from-literal=DATABASE_URL="your-rds-connection-url"
+kubectl apply -f k8s/
+kubectl get pods,service
+```
+
+The secret is not stored in this repository. RDS provides persistence, so the application deployment does not need a Kubernetes volume.
+
 ## Configuration
 
 | Variable | Default | Purpose |
@@ -80,6 +94,8 @@ After pushing to `main`, open the **Actions** run summary for the published imag
 | `OPENAI_API_KEY` | required | OpenAI API authentication |
 | `OPENAI_CHAT_MODEL` | `gpt-4.1-mini` | Answer generation model |
 | `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model |
+| `OPENAI_EMBEDDING_DIMENSIONS` | `1536` | pgvector column and OpenAI embedding dimensions |
+| `DATABASE_URL` | required | PostgreSQL connection URL, including `sslmode=require` for RDS |
 | `CHUNK_SIZE` | `1000` | Approximate chunk size in characters |
 | `CHUNK_OVERLAP` | `200` | Character overlap between chunks |
 | `TOP_K` | `4` | Retrieved chunks per question |
@@ -101,10 +117,10 @@ ruff check app tests
 app/
   main.py                 FastAPI routes and static UI hosting
   document_processing.py Text extraction and chunking
-  rag_service.py          OpenAI, FAISS, retrieval, and generation
+  rag_service.py          OpenAI, PostgreSQL/pgvector retrieval, and generation
   static/                 Browser interface
-data/                     Local FAISS index and metadata (gitignored)
 tests/                    Unit and API smoke tests
+k8s/                      Kubernetes Deployment and LoadBalancer Service
 ```
 
 ## Current boundaries
